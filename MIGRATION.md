@@ -2,8 +2,9 @@
 
 Already on v2? Skip to
 [Upgrading a v2 install to 2.5](#upgrading-a-v2-install-to-25),
-[to 2.6](#upgrading-a-v2-install-to-26) or
-[to 2.7](#upgrading-a-v2-install-to-27).
+[to 2.6](#upgrading-a-v2-install-to-26),
+[to 2.7](#upgrading-a-v2-install-to-27) or
+[to 2.7.1](#upgrading-a-v2-install-to-271).
 
 One command does the mechanical work:
 
@@ -835,3 +836,26 @@ needs no change: reinstall to pick it up.
 your GLaDOS checkout, or the plugin, to 2.7.0; reinstall in each mode the
 project uses; run `check`; add the `Skill(...)` rules if you schedule the
 ceremonies; commit.
+
+## Upgrading a v2 install to 2.7.1
+
+2.7.1 changes the Claude Code Stop hook so that a session which runs for
+days cannot be held by it forever. Nothing in a manifest changes, and a
+reinstall refreshes `.glados/hooks/claude-stop-hook.py`. In the plugin-only
+case copy it again, as before.
+
+- **The hook can be got past.** It never blocks a stop that already follows
+  its own block (`stop_hook_active`), blocks at most 3 times per session
+  (`GLADOS_STOP_HOOK_MAX_BLOCKS` changes that), and `GLADOS_STOP_HOOK=off`
+  turns it off. When it lets a stop through with a run unsaved, it says so
+  and names the records. Details in [hooks/README.md](hooks/README.md).
+- **One setting to change on a system with only `python3`.** The documented
+  hook command was `python .glados/hooks/claude-stop-hook.py`, which does
+  not start where there is no `python` (macOS, or Debian and Ubuntu without
+  `python-is-python3`), and a hook that cannot start does not guard. The
+  command is now
+  `"$(command -v python || command -v python3)" .glados/hooks/claude-stop-hook.py`,
+  which picks one interpreter and runs the hook once. A project where
+  `python` exists can leave its `.claude/settings.json` as it is; one with
+  only `python3` should change the `command` of its Stop hook to the new
+  form. The installer does not write this file, so it will not change it.
