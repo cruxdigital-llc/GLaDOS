@@ -77,9 +77,19 @@ def _python() -> str:
 
 
 SAVE = f"{_python()} .glados/glados.py ledger save"
+
+
+def _save(root: Path) -> str:
+    """The save command for this repo. Gemini has no plugin install: the
+    hook runs from .glados/hooks/ beside the repo's own .glados/glados.py.
+    (The Claude hook's version also knows the plugin's bin/glados.py.)"""
+    return SAVE
+
+
 # How the block message ends, before ABANDON.
-FINISH = (f"Save it ({SAVE}) before finishing, or, if the run is "
-          "abandoned, ")
+def _finish(root: Path) -> str:
+    return (f"Save it ({_save(root)}) before finishing, or, if the run is "
+            "abandoned, ")
 
 
 def _git(root: Path, *args, stdin: str = "") -> str:
@@ -426,7 +436,7 @@ def in_flight_without_record(root: Path):
                   "one's)"] if unreadable else [])
         fixes += ([f"give this user read access to {RUNS}/ and all in it"]
                   if unlistable else [])
-        fixes.append(f"save every record ({SAVE})")
+        fixes.append(f"save every record ({_save(root)})")
         fix = (", ".join(fixes[:-1]) + (", and " if len(fixes) > 2 else
                                         " and ") + fixes[-1])
         listed = (f"; not saved to the {LEDGER} branch: "
@@ -450,7 +460,7 @@ def in_flight_without_record(root: Path):
         reason += (f" {path} is {what}, not a record file: put the record "
                    "file there under that name, or correct the marker line "
                    "to the record's name.")
-    return reason + " " + FINISH + ABANDON
+    return reason + " " + _finish(root) + ABANDON
 
 
 def main() -> int:

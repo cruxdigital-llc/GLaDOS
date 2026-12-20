@@ -144,6 +144,25 @@ def _python() -> str:
 
 
 SAVE = f"{_python()} .glados/glados.py ledger save"
+# The plugin's own CLI, beside this hook in a plugin install (bin/glados.py).
+PLUGIN_CLI = Path(__file__).resolve().parent.parent / "bin" / "glados.py"
+
+
+def _save(root: Path) -> str:
+    """The save command for this repo: its own .glados/glados.py when it has
+    one; in a plugin-only repo, which has none, the plugin's bin/glados.py by
+    its absolute path (quoted for a POSIX shell, as the hint is run there).
+    With neither, the documented .glados/glados.py form. Never raises."""
+    try:
+        if os.path.isfile(_os_path(root / ".glados" / "glados.py")):
+            return SAVE
+        if os.path.isfile(_os_path(PLUGIN_CLI)):
+            return f"{_python()} {shlex.quote(PLUGIN_CLI.as_posix())} ledger save"
+    except (OSError, ValueError):
+        pass
+    return SAVE
+
+
 # Environment: the kill switch, and the bound on blocks per session.
 KILL_SWITCH = "GLADOS_STOP_HOOK"
 STATE_DIR_ENV = "GLADOS_STOP_HOOK_STATE_DIR"
@@ -151,8 +170,9 @@ OFF_VALUES = ("off", "0", "false", "no")
 MAX_BLOCKS_ENV = "GLADOS_STOP_HOOK_MAX_BLOCKS"
 DEFAULT_MAX_BLOCKS = 3
 # How the block message ends, before ABANDON.
-FINISH = (f"Finish the epilogue — save it ({SAVE}) — or, if the run is "
-          "abandoned, ")
+def _finish(root: Path) -> str:
+    return (f"Finish the epilogue — save it ({_save(root)}) — or, if the run "
+            "is abandoned, ")
 
 
 def _max_blocks() -> int:
@@ -165,14 +185,14 @@ def _max_blocks() -> int:
     return n if n >= 0 else DEFAULT_MAX_BLOCKS
 
 
-def _state_dir():
+def _state_dir(use_override: bool = True):
     """The directory that holds the block counts, or None when there is no
     place to put one. Per user, never a shared one such as /tmp, where
     another local user could plant a link in it: GLADOS_STOP_HOOK_STATE_DIR
     (for tests and unusual setups), else $XDG_RUNTIME_DIR, else
     %LOCALAPPDATA% on Windows, else ~/.cache."""
     try:
-        override = os.environ.get(STATE_DIR_ENV, "")
+        override = os.environ.get(STATE_DIR_ENV, "") if use_override else ""
         if override:
             return Path(override)
         runtime = os.environ.get("XDG_RUNTIME_DIR", "")
@@ -213,19 +233,69 @@ def _safe_dir(path: Path, create: bool) -> bool:
     return True
 
 
+def _canonical(path) -> str:
+    """One spelling per directory: the real path (links resolved), in the
+    platform's case (Windows and its separators fold; POSIX keeps case).
+    Two spellings of the same directory share one block count; keyed on the
+    spelling, an uppercased cwd on Windows started a fresh count, and a clean
+    stop under one spelling cleared the other's. Never raises."""
+    try:
+        return os.path.normcase(os.path.realpath(_os_path(str(path))))
+    except (OSError, ValueError):
+        return os.path.normcase(str(path))
+
+
+def _inside(child, parent) -> bool:
+    """Whether ``child`` is ``parent`` or under it, asked of the file system:
+    each existing directory on ``child``'s way up is compared with ``parent``
+    by identity (device and inode, or Windows file index), so another case on
+    a case-insensitive disk (macOS, Windows) or a link to it still counts. A
+    ``parent`` not there yet is compared by its canonical spelling. Never
+    raises."""
+    want, have = _canonical(parent), _canonical(child)
+    try:
+        if os.path.commonpath([have, want]) == want:
+            return True
+    except ValueError:      # different drives, or a mix of kinds
+        pass
+    try:
+        top = os.stat(_os_path(str(parent)))
+    except (OSError, ValueError):
+        return False
+    here = Path(os.path.abspath(str(child)))
+    for step in (here, *here.parents):
+        try:
+            st = os.stat(_os_path(str(step)))
+        except (OSError, ValueError):
+            continue
+        if (st.st_dev, st.st_ino) == (top.st_dev, top.st_ino):
+            return True
+    return False
+
+
 def _count_file(root: Path, event):
     """Where this session's block count lives, or None: a per-user directory,
     never the work tree (a file under .glados/runs/ is one the guard may find
-    unsaved). One file per project and session id, named by a hash so no id
-    can make an odd file name. An event with no usable session_id shares one
-    name. Nothing is touched here."""
-    base = _state_dir()
+    unsaved, and `ledger save` would carry it). A state directory inside this
+    repo's .glados/ is never used: an override there gives way to the
+    per-user default, and a default there too (an odd XDG_RUNTIME_DIR) means
+    no place (None). One file per project (by its canonical path, see
+    _canonical) and session id, named by a hash so no id can make an odd file
+    name. An event with no usable session_id shares one name. Nothing is
+    touched here."""
+    glados = root / ".glados"
+    base = None
+    for use_override in (True, False):
+        candidate = _state_dir(use_override)
+        if candidate is not None and not _inside(candidate, glados):
+            base = candidate
+            break
     if base is None:
         return None
     sid = event.get("session_id") if isinstance(event, dict) else None
     sid = sid if isinstance(sid, str) and sid else "no-session"
-    key = hashlib.sha256(f"{root}\0{sid}".encode("utf-8", "surrogatepass")
-                         ).hexdigest()[:24]
+    key = hashlib.sha256(f"{_canonical(root)}\0{sid}".encode(
+        "utf-8", "surrogatepass")).hexdigest()[:24]
     return base / key
 
 
@@ -274,11 +344,24 @@ def _read_count(path: Path):
     return n if n > 0 else 0
 
 
+def _write_all(fd: int, data: bytes) -> None:
+    """Write every byte, or raise. os.write may write fewer bytes than asked
+    (a full disk, a signal): taken as done, a count of 10 written as "1"
+    read back as 1, and the hook could block again past its limit."""
+    while data:
+        n = os.write(fd, data)
+        if n <= 0:
+            raise OSError("the block count was not written")
+        data = data[n:]
+
+
 def _write_count(path: Path, n: int) -> bool:
     """Whether the count was stored. Never raises, and never writes through
     a link: it is written to a new file of its own, made without following
-    a link, and moved over the count, which replaces whatever stands there
-    (a link included) instead of opening it."""
+    a link, written in full and flushed to disk, then moved over the count,
+    which replaces whatever stands there (a link included) instead of
+    opening it. Any failure before the move leaves the old count as it was
+    and returns False, so the caller takes its warning path."""
     if not _safe_dir(path.parent, create=True):
         return False
     tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
@@ -286,7 +369,8 @@ def _write_count(path: Path, n: int) -> bool:
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW,
                      0o600)
         try:
-            os.write(fd, str(n).encode("ascii"))
+            _write_all(fd, str(n).encode("ascii"))
+            os.fsync(fd)
         finally:
             os.close(fd)
         os.replace(tmp, path)
@@ -299,15 +383,28 @@ def _write_count(path: Path, n: int) -> bool:
     return True
 
 
-def _reset_count(path) -> None:
+def _reset_count(path):
     """Forget the count (a stop found nothing unsaved). Only in a safe
-    directory, and a link there is removed, never followed."""
-    if path is None or not _safe_dir(path.parent, create=False):
-        return
+    directory, and a link there is removed, never followed. Returns None
+    when the count is gone (or never was), else why it could not be removed:
+    a count left behind would give the next run in this session a spent
+    allowance without a word, so the caller says so."""
+    if path is None:
+        return None
+    if not _safe_dir(path.parent, create=False):
+        # Never made is nothing to reset; one that is there but unsafe (a
+        # link, another user's, writable by others) is left alone, and said.
+        if not _present(path.parent):
+            return None
+        return ("its directory is not safe to change: a link, not this "
+                "user's, or writable by others")
     try:
         os.unlink(path)
-    except OSError:
-        pass
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        return f"{type(e).__name__}: {e.strerror or e}"
+    return None
 
 
 def _let_through(why: str, reason: str) -> int:
@@ -672,7 +769,7 @@ def in_flight_without_record(root: Path):
                   "one's)"] if unreadable else [])
         fixes += ([f"give this user read access to {RUNS}/ and all in it"]
                   if unlistable else [])
-        fixes.append(f"save every record ({SAVE})")
+        fixes.append(f"save every record ({_save(root)})")
         fix = (", ".join(fixes[:-1]) + (", and " if len(fixes) > 2 else
                                         " and ") + fixes[-1])
         listed = (f"; not saved to the {LEDGER} branch: "
@@ -696,7 +793,7 @@ def in_flight_without_record(root: Path):
         reason += (f" {path} is {what}, not a record file: put the record "
                    "file there under that name, or correct the marker line "
                    "to the record's name.")
-    return reason + " " + FINISH + ABANDON
+    return reason + " " + _finish(root) + ABANDON
 
 
 def main() -> int:
@@ -720,7 +817,16 @@ def main() -> int:
     counter = _count_file(root, event)
     reason = in_flight_without_record(root)
     if not reason:
-        _reset_count(counter)
+        failed = _reset_count(counter)
+        if failed:
+            # The stop is allowed (nothing is unsaved); the user hears that the
+            # next run here may be blocked fewer times than the limit, and why.
+            message = (f"GLaDOS stop hook: could not reset its block count at "
+                       f"{counter} ({failed}). The next run in this session "
+                       f"may be blocked fewer than {MAX_BLOCKS_ENV} times; "
+                       "delete that file to restore the full allowance.")
+            json.dump({"systemMessage": message}, sys.stdout)
+            print(message, file=sys.stderr)
         return 0
     # A stop that is already the result of this hook's block is never
     # blocked again: the agent has had its chance.

@@ -10,6 +10,7 @@ stops shipping modules — v1's flagship bug — fails this build.
 
 import argparse
 import ast
+import atexit
 import contextlib
 import datetime
 import importlib
@@ -18,6 +19,7 @@ import io
 import json
 import os
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -75,7 +77,11 @@ def run_cli(*args, env=None):
 
 
 def tmpdir(prefix="glados-test-"):
+    """A new temporary directory, removed when the test run exits (state
+    directories and fixture repos included), so a run leaves nothing behind.
+    Removal is best effort: a file Windows still holds open is skipped."""
     d = Path(tempfile.mkdtemp(prefix=prefix))
+    atexit.register(shutil.rmtree, d, ignore_errors=True)
     return d
 
 
@@ -600,7 +606,7 @@ class TestVendor(unittest.TestCase):
         is where a project's settings run them from, byte for byte: a copy
         that drifted would guard by older rules. The two guards share one
         core, byte for byte, from _present through in_flight_without_record;
-        only the FINISH wording and main() differ."""
+        only the _save and _finish wording and main() differ."""
         hooks = sorted((REPO / "hooks").glob("*.py"))
         self.assertEqual([p.name for p in hooks],
                          ["claude-stop-hook.py", "gemini-afteragent-guard.py"])
@@ -7653,24 +7659,37 @@ class TestClaudeStopHookWayOut(unittest.TestCase):
     COMMAND = ('"$(command -v python || command -v python3)" '
                '.glados/hooks/claude-stop-hook.py')
 
-    def setUp(self):
-        self.repo = tmpdir("glados-wayout-") / "r"
-        self.repo.mkdir()
+    @staticmethod
+    def make_repo():
+        """A git repo with a run in flight whose record (r1.md) is unsaved."""
+        repo = tmpdir("glados-wayout-") / "r"
+        repo.mkdir()
         for args in (("init", "-q"), ("config", "user.email", "t@example.com"),
                      ("config", "user.name", "t"),
                      ("config", "commit.gpgsign", "false"),
                      ("checkout", "-q", "-b", "main")):
-            subprocess.run(["git", "-C", str(self.repo), *args],
+            subprocess.run(["git", "-C", str(repo), *args],
                            capture_output=True)
-        write(self.repo / "a.txt", "x\n")
-        subprocess.run(["git", "-C", str(self.repo), "add", "-A"],
+        write(repo / "a.txt", "x\n")
+        subprocess.run(["git", "-C", str(repo), "add", "-A"],
                        capture_output=True)
-        subprocess.run(["git", "-C", str(self.repo), "commit", "-q", "-m",
+        subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m",
                         "init"], capture_output=True)
-        runs = self.repo / ".glados" / "runs"
+        runs = repo / ".glados" / "runs"
         write(runs / "r1.md", "# r1\n")
         write(runs / "current", "r1.md\n")
         write(runs / "stack", "r1.md\n")
+        return repo
+
+    def load_hook(self):
+        spec = importlib.util.spec_from_file_location("stop_hook_mod",
+                                                      self.HOOK)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def setUp(self):
+        self.repo = self.make_repo()
         # The hook keeps its block count in a directory of its own, which
         # it makes; each test names a new one, so no count leaks between
         # tests or into the user's.
@@ -7744,12 +7763,35 @@ class TestClaudeStopHookWayOut(unittest.TestCase):
             with self.subTest(value=value):
                 env = self.env(GLADOS_STOP_HOOK=value,
                                PATH=f"{fake}{os.pathsep}{os.environ['PATH']}")
-                p = subprocess.run([sys.executable, str(self.HOOK)],
-                                   input=json.dumps({"cwd": str(self.repo)}),
-                                   capture_output=True, text=True, env=env,
-                                   timeout=60)
-                self.assertEqual((p.returncode, p.stdout, p.stderr),
-                                 (0, "", ""))
+                # stdin stays OPEN while the hook runs: a hook that read the
+                # event (waiting for EOF) before checking the switch would
+                # hang here and fail on the timeout, not pass.
+                p = subprocess.Popen([sys.executable, str(self.HOOK)],
+                                     stdin=subprocess.PIPE,
+                                     stdout=subprocess.PIPE,
+                                     stderr=subprocess.PIPE, text=True,
+                                     env=env)
+                try:
+                    try:
+                        p.stdin.write(json.dumps({"cwd": str(self.repo)}))
+                        p.stdin.flush()
+                    except BrokenPipeError:
+                        pass    # it exited first, as a switched-off hook may
+                    try:
+                        rc = p.wait(timeout=30)
+                    except subprocess.TimeoutExpired:
+                        self.fail("the hook waited for stdin to close")
+                    out, err = p.stdout.read(), p.stderr.read()
+                finally:
+                    for stream in (p.stdin, p.stdout, p.stderr):
+                        try:
+                            stream.close()
+                        except BrokenPipeError:
+                            pass
+                    if p.poll() is None:
+                        p.kill()
+                        p.wait()
+                self.assertEqual((rc, out, err), (0, "", ""))
                 self.assertFalse(trip.exists(), "git ran")
         for value in ("", "on", "1", "yes", "offf", "disable"):
             with self.subTest(still_on=value):
@@ -7976,8 +8018,13 @@ class TestClaudeStopHookWayOut(unittest.TestCase):
         self.assertTrue(mod._safe_dir(d, create=True))
         (d / "c").write_text("1")
         self.assertEqual(mod._read_count(d / "c"), 1)
-        with mock.patch.object(os, "geteuid", return_value=os.geteuid() + 1):
-            self.assertFalse(mod._own_file(os.open(d / "c", os.O_RDONLY)))
+        fd = os.open(d / "c", os.O_RDONLY)
+        try:
+            with mock.patch.object(os, "geteuid",
+                                   return_value=os.geteuid() + 1):
+                self.assertFalse(mod._own_file(fd))
+        finally:
+            os.close(fd)
 
     def test_a_count_that_exists_but_cannot_be_read_lets_the_stop_through(
             self):
@@ -8034,24 +8081,208 @@ class TestClaudeStopHookWayOut(unittest.TestCase):
         self.assertFalse(self.state.exists())
         self.assertEqual(self.stop()[0], "block")
 
+    def other_spelling(self):
+        """The repo's directory under another spelling: in another case on
+        Windows (one directory there), through a link elsewhere."""
+        if os.name == "nt":
+            return str(self.repo).swapcase()
+        link = self.temp / "link-to-repo"
+        try:
+            link.symlink_to(self.repo, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            self.skipTest("no links here")
+        return str(link)
+
+    def test_two_spellings_of_one_directory_share_one_count(self):
+        """Limit 1, one session, one unsaved record: block, then a warning,
+        then (the same directory spelled another way) a second warning, not
+        a fresh block. A different project still starts its own count."""
+        other = self.other_spelling()
+        self.assertTrue(os.path.samefile(other, self.repo))
+        env = self.env(GLADOS_STOP_HOOK_MAX_BLOCKS="1")
+        self.assertEqual(self.stop(env=env)[0], "block")
+        decision, out, err = self.stop(env=env)
+        self.assertIsNone(decision)
+        self.assertLoud(out, err)
+        decision, out, err = self.stop(env=env, cwd=other)
+        self.assertIsNone(decision, "another spelling started a fresh count")
+        self.assertIn("blocked 1 time(s) already", out["systemMessage"])
+        self.assertEqual(len(self.counts()), 1)
+        second = self.make_repo()
+        self.assertEqual(self.stop(env=env, cwd=str(second))[0], "block")
+        self.assertEqual(len(self.counts()), 2)
+
+    def test_a_clean_stop_under_another_spelling_clears_the_same_count(self):
+        other = self.other_spelling()
+        self.assertEqual(self.stop()[0], "block")
+        self.assertEqual(len(self.counts()), 1)
+        for name in ("current", "stack"):
+            (self.repo / ".glados" / "runs" / name).unlink()
+        decision, out, _ = self.stop(cwd=other)
+        self.assertIsNone(decision)
+        self.assertNotIn("systemMessage", out)
+        self.assertEqual(self.counts(), [], "the clean stop missed the count")
+
+    def test_a_short_write_finishes_or_keeps_the_old_count(self):
+        """os.write may write fewer bytes than asked. One that writes a byte
+        at a time still stores the whole count (10, not 1); one that writes
+        nothing, or a flush that fails, stores nothing, keeps the old count,
+        leaves no temporary file, and reports failure (the warning path)."""
+        mod = self.load_hook()
+        d = self.temp / "mine"
+        count = d / "c"
+        self.assertTrue(mod._write_count(count, 9))
+        real_write = os.write
+        with mock.patch.object(os, "write",
+                               side_effect=lambda fd, b: real_write(fd, b[:1])):
+            self.assertTrue(mod._write_count(count, 10))
+        self.assertEqual(mod._read_count(count), 10)
+        with mock.patch.object(os, "write", return_value=0):
+            self.assertFalse(mod._write_count(count, 11))
+        with mock.patch.object(os, "fsync", side_effect=OSError("disk full")):
+            self.assertFalse(mod._write_count(count, 11))
+        self.assertEqual(mod._read_count(count), 10)
+        self.assertEqual(sorted(p.name for p in d.iterdir()), ["c"])
+
+    def test_a_short_write_at_the_limit_takes_the_warning_path(self):
+        """End to end: count 9, limit 10, and a store that cannot complete:
+        the stop is let through loudly, and the count stays 9."""
+        mod = self.load_hook()
+        count = self._one_block()
+        count.write_text("9")
+        self.assertEqual(mod._read_count(count), 9)
+        if os.name != "posix" or os.geteuid() == 0:
+            self.skipTest("directory permissions do not bind a superuser or "
+                          "a non-POSIX system")
+        if True:
+            # A directory no one can write: the temporary file cannot be made.
+            self.state.chmod(0o500)
+            try:
+                decision, out, err = self.stop(
+                    env=self.env(GLADOS_STOP_HOOK_MAX_BLOCKS="10"))
+            finally:
+                self.state.chmod(0o700)
+            self.assertIsNone(decision)
+            self.assertLoud(out, err)
+            self.assertIn("cannot be stored safely", out["systemMessage"])
+            self.assertEqual(mod._read_count(count), 9)
+
+    def test_a_state_dir_inside_the_runs_directory_is_not_used(self):
+        """GLADOS_STOP_HOOK_STATE_DIR pointing into .glados/runs/ would put a
+        count where `ledger save` carries it: the per-user default is used
+        instead, so nothing is written under .glados/runs/."""
+        inside = self.repo / ".glados" / "runs" / "state"
+        default = self.temp / "runtime"
+        env = self.env(GLADOS_STOP_HOOK_STATE_DIR=str(inside),
+                       XDG_RUNTIME_DIR=str(default))
+        self.assertEqual(self.stop(env=env)[0], "block")
+        self.assertFalse(inside.exists())
+        self.assertEqual(len(list((default / "glados-stop-hook").iterdir())),
+                         1)
+
+    def test_an_override_into_runs_in_another_case_is_not_used(self):
+        """On a disk that ignores case (macOS, Windows), .GLADOS/runs is
+        .glados/runs: an override spelled that way is refused too."""
+        upper = self.repo / ".GLADOS" / "runs"
+        if not upper.is_dir():
+            self.skipTest("this file system tells case apart")
+        default = self.temp / "runtime"
+        env = self.env(GLADOS_STOP_HOOK_STATE_DIR=str(upper / "state"),
+                       XDG_RUNTIME_DIR=str(default),
+                       LOCALAPPDATA=str(default))
+        self.assertEqual(self.stop(env=env)[0], "block")
+        self.assertFalse((self.repo / ".glados" / "runs" / "state").exists())
+
+    def test_no_count_is_kept_under_glados_even_by_the_fallback(self):
+        """An override under .glados/ AND a runtime directory under it too:
+        there is no place for a count, so the stop goes through loudly and
+        nothing is written under .glados/."""
+        if os.name == "nt":
+            self.skipTest("XDG_RUNTIME_DIR is not read on Windows first")
+        glados = self.repo / ".glados"
+        before = sorted(p.relative_to(glados) for p in glados.rglob("*"))
+        env = self.env(GLADOS_STOP_HOOK_STATE_DIR=str(glados / "runs" / "s"),
+                       XDG_RUNTIME_DIR=str(glados / "rt"))
+        decision, out, err = self.stop(env=env)
+        self.assertIsNone(decision)
+        self.assertLoud(out, err)
+        self.assertEqual(sorted(p.relative_to(glados)
+                                for p in glados.rglob("*")), before)
+
+    def test_a_count_in_an_unsafe_directory_is_reported_not_reset(self):
+        """A clean stop whose count directory exists but is not safe (here,
+        writable by others) leaves it alone and says so."""
+        if os.name != "posix":
+            self.skipTest("a directory mode is a POSIX notion")
+        count = self._one_block()
+        for name in ("current", "stack"):
+            (self.repo / ".glados" / "runs" / name).unlink()
+        self.state.chmod(0o777)
+        try:
+            decision, out, err = self.stop()
+        finally:
+            self.state.chmod(0o700)
+        self.assertIsNone(decision)
+        self.assertIn("could not reset its block count", out["systemMessage"])
+        self.assertIn("not safe", out["systemMessage"])
+        self.assertTrue(count.exists())
+
+    def test_a_count_that_cannot_be_reset_is_reported(self):
+        """A clean stop that cannot remove the count says so, since the next
+        run in this session would otherwise start with a spent allowance."""
+        if os.name != "posix" or os.geteuid() == 0:
+            self.skipTest("directory permissions do not bind a superuser or "
+                          "a non-POSIX system")
+        count = self._one_block()
+        for name in ("current", "stack"):
+            (self.repo / ".glados" / "runs" / name).unlink()
+        self.state.chmod(0o500)
+        try:
+            decision, out, err = self.stop()
+        finally:
+            self.state.chmod(0o700)
+        self.assertIsNone(decision)
+        self.assertIn("could not reset its block count", out["systemMessage"])
+        self.assertIn(out["systemMessage"], err)
+        self.assertTrue(count.exists())
+
+    def test_the_save_hint_falls_back_to_the_plugin_cli(self):
+        """A repo with its own .glados/glados.py is told to run that; a
+        plugin-only repo, which has none, the plugin's bin/glados.py."""
+        mod = self.load_hook()
+        plugin = mod.PLUGIN_CLI
+        self.assertTrue(plugin.is_file(), plugin)
+        hint = mod._save(self.repo)
+        self.assertTrue(hint.endswith(" ledger save"), hint)
+        self.assertIn(plugin.as_posix(), " ".join(shlex.split(hint)))
+        write(self.repo / ".glados" / "glados.py", "")
+        self.assertEqual(mod._save(self.repo), mod.SAVE)
+        self.assertIn(".glados/glados.py ledger save", mod._save(self.repo))
+
     def test_the_save_hint_names_the_interpreter_running_the_hook(self):
         spec = importlib.util.spec_from_file_location("stop_hook_mod",
                                                       self.HOOK)
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
         pick = '"$(command -v python || command -v python3)"'
+        # Absolute paths in this platform's own form (a POSIX path has no
+        # drive, so it is not absolute on Windows and took the fallback).
+        venv = str(self.temp / "venv" / "bin" / "python3.12")
+        spaced = str(self.temp / "my venv" / "bin" / "python3.12")
+        self.assertTrue(os.path.isabs(venv) and os.path.isabs(spaced))
         for exe, want in (("/usr/bin/python3", "python3"),
                           ("/usr/bin/python", "python"),
                           ("C:\\Python\\Python.exe", "python"),
-                          ("/opt/venv/bin/python3.12",
-                           "/opt/venv/bin/python3.12"),
-                          ("/opt/my venv/bin/python3.12",
-                           "'/opt/my venv/bin/python3.12'"),
+                          (venv, shlex.quote(venv)),
+                          (spaced, shlex.quote(spaced)),
                           ("python3.12", pick),
                           ("", pick)):
             with self.subTest(executable=exe):
                 with mock.patch.object(sys, "executable", exe):
                     self.assertEqual(mod._python(), want)
+        # The path with a space is quoted, so the shell reads it as one word.
+        with mock.patch.object(sys, "executable", spaced):
+            self.assertEqual(shlex.split(mod._python()), [spaced])
 
     def test_the_save_hint_runs_where_only_python3_exists(self):
         """The hook, started by `python3` alone, tells the agent to save
