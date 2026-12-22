@@ -21,21 +21,92 @@ Wire it in `.claude/settings.json`:
         "Stop": [
           { "hooks": [
             { "type": "command",
-              "command": "python .glados/hooks/claude-stop-hook.py" }
+              "command": "\\"$(command -v python || command -v python3)\\" .glados/hooks/claude-stop-hook.py" }
           ] }
         ]
       }
     }
 
+The command picks ONE interpreter and runs the hook once: `python` where
+there is one (Windows, and every install that worked before), else
+`python3` (macOS, and Debian or Ubuntu without `python-is-python3`, where a
+bare `python` command fails to start, and a hook that cannot start is a
+non-blocking error: the guard would not run and the session would end).
+Claude Code runs a hook command in a shell (the POSIX shell, Git Bash on
+Windows), which is what `command -v` needs. Where the hook runs from
+PowerShell instead, use `python .glados/hooks/claude-stop-hook.py`.
+
 Protocol (Claude Code Stop hook): reads a JSON event on stdin; to block the
 stop, prints {"decision": "block", "reason": "..."} and exits 0. The guard is
 conditional on the in-flight marker, so ordinary sessions end freely.
 
+A hook that blocks forever strands a session that runs for days with nobody
+watching, for instance when a ledger save keeps failing (a push that cannot
+reach the remote). So the hook can always be got past, in three ways:
+
+- `stop_hook_active`. Claude Code sets `"stop_hook_active": true` in the event
+  when the session is already continuing because a Stop hook blocked the
+  previous stop. The hook never blocks such a stop. It still runs the check
+  and, with a run unfinished, lets the stop through LOUDLY (see below). So
+  within one stop the hook blocks at most once, and that one block is a real
+  chance: the agent is told which records are unsaved and how to save them
+  (or to abandon the run) and keeps working. Passing unconditionally on
+  `stop_hook_active` is what makes the hook unable to loop; the bound in the
+  next item covers the stops that do not carry it (an older Claude Code that
+  never sets it, or a new stop after the user or a scheduler restarts the
+  session). Only a real `true` counts: anything else (a string, a missing
+  key) reads as not active, and the hook blocks, as it did before.
+- Bounded attempts. The hook blocks at most 3 times per session (the event's
+  `session_id`), or `GLADOS_STOP_HOOK_MAX_BLOCKS` times: a whole number, 0
+  or more; anything else (not a number, negative) means 3. The next stop is
+  let through loudly. The count is the number of blocks since the last stop
+  that found nothing unsaved, so a session that ran two runs gets a fresh
+  allowance for the second. It is kept in a small file per project and
+  session id in a directory of the user's own: `$XDG_RUNTIME_DIR/
+  glados-stop-hook/` when that is set, else `glados/stop-hook` under
+  %LOCALAPPDATA% on Windows, else `~/.cache/glados/stop-hook/`
+  (`GLADOS_STOP_HOOK_STATE_DIR` names another, for tests and unusual
+  setups). It is never under `.glados/runs/`, where it would be a file the
+  guard could find unsaved and `ledger save` would carry, and never in a
+  shared temp directory, where another local user could plant a link. The
+  directory is made with mode 0700, and the hook trusts it only if it is
+  no link, is owned by this user and is not writable by group or others
+  (on Windows only the no-link check exists; the per-user location is what
+  protects it). The count is opened without following a link and must be a
+  regular file of this user's, and it is stored by writing a new file and
+  moving it over the old, so no write goes through a link. A count that is
+  not there yet reads as 0, so the hook blocks before the limit, as always,
+  and so does one holding no number. A count the hook cannot trust (an
+  unsafe directory, or a file that exists but cannot be read, or is a link,
+  or is not this user's) cannot bound anything, and neither can one that
+  cannot be stored, so then the hook does not block (loudly): a guard that
+  cannot count must not be allowed to block forever. An event with no usable
+  `session_id` counts under one shared name for the project.
+  Two assumptions are stated, not coded. Claude Code runs a session's
+  Stop hooks one at a time, so the count's read then write is not
+  locked: runs of the hook that overlap for one session could block
+  more than the limit before one lets the stop through. And the state
+  directory's parents are trusted: the checks cover the directory
+  itself, so a GLADOS_STOP_HOOK_STATE_DIR under a directory another
+  user can write is not safe.
+- Kill switch. `GLADOS_STOP_HOOK=off` (also `0`, `false` or `no`, in any
+  case) makes the hook exit 0 at once, before it reads the event or runs
+  git. Any other value, or none, leaves it on. This is for the person who
+  starts the session; the agent has no reason to set it.
+
+"Loudly" is a stop the hook lets through with a run unfinished. It prints
+{"systemMessage": "..."} on stdout, which Claude Code shows to the user as a
+warning, and the same text on stderr (the hook log). The message names the
+run records that are not saved and how to save or abandon the run, the text
+a block carries. A stop with nothing unsaved prints nothing.
+
 Dependency-free; Python 3.10+.
 """
 
+import hashlib
 import json
 import os
+import shlex
 import stat
 import subprocess
 import sys
@@ -50,10 +121,299 @@ RUNS = ".glados/runs"
 LEDGER = "glados/ledger"
 # Files directly under .glados/runs/ that never leave the working tree.
 LOCAL_ONLY = ("current", "stack", ".gitignore")
-SAVE = "python .glados/glados.py ledger save"
+
+
+def _python() -> str:
+    """The command that starts Python in the save hint: the name of the
+    interpreter running this hook when that is `python` or `python3` (it is
+    on the PATH by that name, since the hook's command found it there). An
+    absolute path to any other name (a versioned or venv interpreter,
+    python3.12) is used as that path, quoted for a POSIX shell. Anything
+    else gets the pick the settings.json command makes. A fixed `python`
+    failed on a machine with only `python3`, and cost the agent its chance
+    to save."""
+    exe = sys.executable or ""
+    name = exe.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    if name.endswith(".exe"):
+        name = name[:-4]
+    if name in ("python", "python3"):
+        return name
+    if os.path.isabs(exe):
+        return shlex.quote(exe)
+    return '"$(command -v python || command -v python3)"'
+
+
+SAVE = f"{_python()} .glados/glados.py ledger save"
+# The plugin's own CLI, beside this hook in a plugin install (bin/glados.py).
+PLUGIN_CLI = Path(__file__).resolve().parent.parent / "bin" / "glados.py"
+
+
+def _save(root: Path) -> str:
+    """The save command for this repo: its own .glados/glados.py when it has
+    one; in a plugin-only repo, which has none, the plugin's bin/glados.py by
+    its absolute path (quoted for a POSIX shell, as the hint is run there).
+    With neither, the documented .glados/glados.py form. Never raises."""
+    try:
+        if os.path.isfile(_os_path(root / ".glados" / "glados.py")):
+            return SAVE
+        if os.path.isfile(_os_path(PLUGIN_CLI)):
+            return f"{_python()} {shlex.quote(PLUGIN_CLI.as_posix())} ledger save"
+    except (OSError, ValueError):
+        pass
+    return SAVE
+
+
+# Environment: the kill switch, and the bound on blocks per session.
+KILL_SWITCH = "GLADOS_STOP_HOOK"
+STATE_DIR_ENV = "GLADOS_STOP_HOOK_STATE_DIR"
+OFF_VALUES = ("off", "0", "false", "no")
+MAX_BLOCKS_ENV = "GLADOS_STOP_HOOK_MAX_BLOCKS"
+DEFAULT_MAX_BLOCKS = 3
 # How the block message ends, before ABANDON.
-FINISH = (f"Finish the epilogue — save it ({SAVE}) — or, if the run is "
-          "abandoned, ")
+def _finish(root: Path) -> str:
+    return (f"Finish the epilogue — save it ({_save(root)}) — or, if the run "
+            "is abandoned, ")
+
+
+def _max_blocks() -> int:
+    """How many times one session may be blocked: GLADOS_STOP_HOOK_MAX_BLOCKS
+    when it is a whole number of 0 or more, else the default. Never raises."""
+    try:
+        n = int(os.environ.get(MAX_BLOCKS_ENV, "").strip())
+    except ValueError:
+        return DEFAULT_MAX_BLOCKS
+    return n if n >= 0 else DEFAULT_MAX_BLOCKS
+
+
+def _state_dir(use_override: bool = True):
+    """The directory that holds the block counts, or None when there is no
+    place to put one. Per user, never a shared one such as /tmp, where
+    another local user could plant a link in it: GLADOS_STOP_HOOK_STATE_DIR
+    (for tests and unusual setups), else $XDG_RUNTIME_DIR, else
+    %LOCALAPPDATA% on Windows, else ~/.cache."""
+    try:
+        override = os.environ.get(STATE_DIR_ENV, "") if use_override else ""
+        if override:
+            return Path(override)
+        runtime = os.environ.get("XDG_RUNTIME_DIR", "")
+        if runtime and os.path.isabs(runtime):
+            return Path(runtime) / "glados-stop-hook"
+        if os.name == "nt":
+            local = os.environ.get("LOCALAPPDATA", "")
+            base = Path(local) if local else Path.home() / "AppData" / "Local"
+            return base / "glados" / "stop-hook"
+        return Path.home() / ".cache" / "glados" / "stop-hook"
+    except (RuntimeError, OSError, ValueError):
+        return None     # no home directory to be found
+
+
+def _euid():
+    """This user's id, or None where there are no user ids (Windows)."""
+    return os.geteuid() if hasattr(os, "geteuid") else None
+
+
+def _safe_dir(path: Path, create: bool) -> bool:
+    """Whether ``path`` is a directory only this user can write, created
+    with mode 0700 when asked: not a link, owned by this user, and not
+    writable by group or others. On Windows there is no owner or mode to
+    ask of a directory the same way: what is checked there is that it is
+    a directory and no link or junction, under the per-user %LOCALAPPDATA%,
+    which only this user (and administrators) can write by default."""
+    try:
+        if create:
+            os.makedirs(path, mode=0o700, exist_ok=True)
+        st = os.lstat(path)
+    except (OSError, ValueError):
+        return False
+    if _is_link(st) or not stat.S_ISDIR(st.st_mode):
+        return False
+    uid = _euid()
+    if uid is not None and (st.st_uid != uid or st.st_mode & 0o022):
+        return False
+    return True
+
+
+def _canonical(path) -> str:
+    """One spelling per directory: the real path (links resolved), in the
+    platform's case (Windows and its separators fold; POSIX keeps case).
+    Two spellings of the same directory share one block count; keyed on the
+    spelling, an uppercased cwd on Windows started a fresh count, and a clean
+    stop under one spelling cleared the other's. Never raises."""
+    try:
+        return os.path.normcase(os.path.realpath(_os_path(str(path))))
+    except (OSError, ValueError):
+        return os.path.normcase(str(path))
+
+
+def _inside(child, parent) -> bool:
+    """Whether ``child`` is ``parent`` or under it, asked of the file system:
+    each existing directory on ``child``'s way up is compared with ``parent``
+    by identity (device and inode, or Windows file index), so another case on
+    a case-insensitive disk (macOS, Windows) or a link to it still counts. A
+    ``parent`` not there yet is compared by its canonical spelling. Never
+    raises."""
+    want, have = _canonical(parent), _canonical(child)
+    try:
+        if os.path.commonpath([have, want]) == want:
+            return True
+    except ValueError:      # different drives, or a mix of kinds
+        pass
+    try:
+        top = os.stat(_os_path(str(parent)))
+    except (OSError, ValueError):
+        return False
+    here = Path(os.path.abspath(str(child)))
+    for step in (here, *here.parents):
+        try:
+            st = os.stat(_os_path(str(step)))
+        except (OSError, ValueError):
+            continue
+        if (st.st_dev, st.st_ino) == (top.st_dev, top.st_ino):
+            return True
+    return False
+
+
+def _count_file(root: Path, event):
+    """Where this session's block count lives, or None: a per-user directory,
+    never the work tree (a file under .glados/runs/ is one the guard may find
+    unsaved, and `ledger save` would carry it). A state directory inside this
+    repo's .glados/ is never used: an override there gives way to the
+    per-user default, and a default there too (an odd XDG_RUNTIME_DIR) means
+    no place (None). One file per project (by its canonical path, see
+    _canonical) and session id, named by a hash so no id can make an odd file
+    name. An event with no usable session_id shares one name. Nothing is
+    touched here."""
+    glados = root / ".glados"
+    base = None
+    for use_override in (True, False):
+        candidate = _state_dir(use_override)
+        if candidate is not None and not _inside(candidate, glados):
+            base = candidate
+            break
+    if base is None:
+        return None
+    sid = event.get("session_id") if isinstance(event, dict) else None
+    sid = sid if isinstance(sid, str) and sid else "no-session"
+    key = hashlib.sha256(f"{_canonical(root)}\0{sid}".encode(
+        "utf-8", "surrogatepass")).hexdigest()[:24]
+    return base / key
+
+
+# Where the platform has it, a counter that is a link is refused at open.
+_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+# And a count that is a FIFO must not make the open wait for a writer.
+_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+
+
+def _own_file(fd: int) -> bool:
+    """Whether an open file is a regular file of this user's."""
+    st = os.fstat(fd)
+    uid = _euid()
+    return stat.S_ISREG(st.st_mode) and (uid is None or st.st_uid == uid)
+
+
+def _read_count(path: Path):
+    """Blocks so far: 0 when there is no count yet (or it holds no number),
+    so the hook blocks before the limit as it always did; None when it
+    cannot be trusted: the directory is not safe, or the count exists but
+    cannot be read, is a link, or is not this user's regular file. The hook
+    then cannot bound its blocks and lets the stop through."""
+    if not _safe_dir(path.parent, create=False):
+        # Never made yet is no count; one made unsafely is not trusted.
+        return 0 if not _present(path.parent) else None
+    try:
+        if _is_link(os.lstat(path)):
+            return None
+        fd = os.open(path, os.O_RDONLY | _NOFOLLOW | _NONBLOCK)
+    except FileNotFoundError:
+        return 0
+    except (OSError, ValueError):
+        return None
+    try:
+        if not _own_file(fd):
+            return None
+        data = os.read(fd, 64)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    try:
+        n = int(data.decode("ascii").strip())
+    except ValueError:
+        return 0
+    return n if n > 0 else 0
+
+
+def _write_all(fd: int, data: bytes) -> None:
+    """Write every byte, or raise. os.write may write fewer bytes than asked
+    (a full disk, a signal): taken as done, a count of 10 written as "1"
+    read back as 1, and the hook could block again past its limit."""
+    while data:
+        n = os.write(fd, data)
+        if n <= 0:
+            raise OSError("the block count was not written")
+        data = data[n:]
+
+
+def _write_count(path: Path, n: int) -> bool:
+    """Whether the count was stored. Never raises, and never writes through
+    a link: it is written to a new file of its own, made without following
+    a link, written in full and flushed to disk, then moved over the count,
+    which replaces whatever stands there (a link included) instead of
+    opening it. Any failure before the move leaves the old count as it was
+    and returns False, so the caller takes its warning path."""
+    if not _safe_dir(path.parent, create=True):
+        return False
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW,
+                     0o600)
+        try:
+            _write_all(fd, str(n).encode("ascii"))
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp, path)
+    except (OSError, ValueError):
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        return False
+    return True
+
+
+def _reset_count(path):
+    """Forget the count (a stop found nothing unsaved). Only in a safe
+    directory, and a link there is removed, never followed. Returns None
+    when the count is gone (or never was), else why it could not be removed:
+    a count left behind would give the next run in this session a spent
+    allowance without a word, so the caller says so."""
+    if path is None:
+        return None
+    if not _safe_dir(path.parent, create=False):
+        # Never made is nothing to reset; one that is there but unsafe (a
+        # link, another user's, writable by others) is left alone, and said.
+        if not _present(path.parent):
+            return None
+        return ("its directory is not safe to change: a link, not this "
+                "user's, or writable by others")
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        return f"{type(e).__name__}: {e.strerror or e}"
+    return None
+
+
+def _let_through(why: str, reason: str) -> int:
+    """Allow the stop, loudly: the user sees what is left unfinished."""
+    message = (f"GLaDOS stop hook: letting this session end with a run "
+               f"unfinished ({why}). {reason}")
+    json.dump({"systemMessage": message}, sys.stdout)
+    print(message, file=sys.stderr)
+    return 0
 
 
 def _repo_root(cwd: str) -> Path:
@@ -409,7 +769,7 @@ def in_flight_without_record(root: Path):
                   "one's)"] if unreadable else [])
         fixes += ([f"give this user read access to {RUNS}/ and all in it"]
                   if unlistable else [])
-        fixes.append(f"save every record ({SAVE})")
+        fixes.append(f"save every record ({_save(root)})")
         fix = (", ".join(fixes[:-1]) + (", and " if len(fixes) > 2 else
                                         " and ") + fixes[-1])
         listed = (f"; not saved to the {LEDGER} branch: "
@@ -433,10 +793,13 @@ def in_flight_without_record(root: Path):
         reason += (f" {path} is {what}, not a record file: put the record "
                    "file there under that name, or correct the marker line "
                    "to the record's name.")
-    return reason + " " + FINISH + ABANDON
+    return reason + " " + _finish(root) + ABANDON
 
 
 def main() -> int:
+    # The kill switch comes first: nothing is read, nothing is run.
+    if os.environ.get(KILL_SWITCH, "").strip().lower() in OFF_VALUES:
+        return 0
     # Claude Code writes the event in UTF-8. Read as text, stdin decodes in
     # the locale's codec, the ANSI code page on Windows until Python 3.15:
     # a cwd with an ë in it became a path that does not exist, and the
@@ -451,10 +814,38 @@ def main() -> int:
     # session ended. Fall back to the process cwd, as for no cwd.
     cwd = event.get("cwd") if isinstance(event, dict) else None
     root = _repo_root(cwd if isinstance(cwd, str) else "")
+    counter = _count_file(root, event)
     reason = in_flight_without_record(root)
-    if reason:
-        json.dump({"decision": "block", "reason": reason}, sys.stdout)
+    if not reason:
+        failed = _reset_count(counter)
+        if failed:
+            # The stop is allowed (nothing is unsaved); the user hears that the
+            # next run here may be blocked fewer times than the limit, and why.
+            message = (f"GLaDOS stop hook: could not reset its block count at "
+                       f"{counter} ({failed}). The next run in this session "
+                       f"may be blocked fewer than {MAX_BLOCKS_ENV} times; "
+                       "delete that file to restore the full allowance.")
+            json.dump({"systemMessage": message}, sys.stdout)
+            print(message, file=sys.stderr)
         return 0
+    # A stop that is already the result of this hook's block is never
+    # blocked again: the agent has had its chance.
+    if isinstance(event, dict) and event.get("stop_hook_active") is True:
+        return _let_through("the stop already follows a block", reason)
+    # A count that cannot be trusted (no safe place for it, or one that
+    # exists and cannot be read) cannot bound the blocks, so the stop goes
+    # through. A count that is only not there yet reads as 0.
+    blocked = None if counter is None else _read_count(counter)
+    if blocked is None:
+        return _let_through("its block count cannot be read safely", reason)
+    limit = _max_blocks()
+    if blocked >= limit:
+        return _let_through(f"blocked {blocked} time(s) already, the limit "
+                            f"({MAX_BLOCKS_ENV}={limit})", reason)
+    # Count the block before making it, for the same reason.
+    if not _write_count(counter, blocked + 1):
+        return _let_through("its block count cannot be stored safely", reason)
+    json.dump({"decision": "block", "reason": reason}, sys.stdout)
     return 0
 
 

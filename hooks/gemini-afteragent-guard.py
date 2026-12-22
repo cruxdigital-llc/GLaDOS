@@ -40,6 +40,7 @@ otherwise exits 0. Dependency-free; Python 3.10+.
 
 import json
 import os
+import shlex
 import stat
 import subprocess
 import sys
@@ -53,10 +54,42 @@ RUNS = ".glados/runs"
 LEDGER = "glados/ledger"
 # Files directly under .glados/runs/ that never leave the working tree.
 LOCAL_ONLY = ("current", "stack", ".gitignore")
-SAVE = "python .glados/glados.py ledger save"
+
+
+def _python() -> str:
+    """The command that starts Python in the save hint: the name of the
+    interpreter running this hook when that is `python` or `python3` (it is
+    on the PATH by that name, since the hook's command found it there). An
+    absolute path to any other name (a versioned or venv interpreter,
+    python3.12) is used as that path, quoted for a POSIX shell. Anything
+    else gets the pick the settings.json command makes. A fixed `python`
+    failed on a machine with only `python3`, and cost the agent its chance
+    to save."""
+    exe = sys.executable or ""
+    name = exe.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    if name.endswith(".exe"):
+        name = name[:-4]
+    if name in ("python", "python3"):
+        return name
+    if os.path.isabs(exe):
+        return shlex.quote(exe)
+    return '"$(command -v python || command -v python3)"'
+
+
+SAVE = f"{_python()} .glados/glados.py ledger save"
+
+
+def _save(root: Path) -> str:
+    """The save command for this repo. Gemini has no plugin install: the
+    hook runs from .glados/hooks/ beside the repo's own .glados/glados.py.
+    (The Claude hook's version also knows the plugin's bin/glados.py.)"""
+    return SAVE
+
+
 # How the block message ends, before ABANDON.
-FINISH = (f"Save it ({SAVE}) before finishing, or, if the run is "
-          "abandoned, ")
+def _finish(root: Path) -> str:
+    return (f"Save it ({_save(root)}) before finishing, or, if the run is "
+            "abandoned, ")
 
 
 def _git(root: Path, *args, stdin: str = "") -> str:
@@ -403,7 +436,7 @@ def in_flight_without_record(root: Path):
                   "one's)"] if unreadable else [])
         fixes += ([f"give this user read access to {RUNS}/ and all in it"]
                   if unlistable else [])
-        fixes.append(f"save every record ({SAVE})")
+        fixes.append(f"save every record ({_save(root)})")
         fix = (", ".join(fixes[:-1]) + (", and " if len(fixes) > 2 else
                                         " and ") + fixes[-1])
         listed = (f"; not saved to the {LEDGER} branch: "
@@ -427,7 +460,7 @@ def in_flight_without_record(root: Path):
         reason += (f" {path} is {what}, not a record file: put the record "
                    "file there under that name, or correct the marker line "
                    "to the record's name.")
-    return reason + " " + FINISH + ABANDON
+    return reason + " " + _finish(root) + ABANDON
 
 
 def main() -> int:
